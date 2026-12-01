@@ -158,7 +158,23 @@ class PatchVerifier:
                     [],
                 )
 
-        # 4. Independent Security Re-scan on Patched File
+        # 4. Compute baseline rule IDs BEFORE evaluating patched content so shared caches stay consistent
+        orig_rule_ids = {
+            f.rule_id
+            for f in original_findings
+            if getattr(f, "file_path", None) == target_file or not getattr(f, "file_path", None)
+        }
+
+        baseline_rule_ids = set(orig_rule_ids)
+        if target_file.endswith("package.json"):
+            baseline_rule_ids.update(f.rule_id for f in self.static_analyzer.scan_file(target_file, original_content))
+            baseline_rule_ids.update(f.rule_id for f in await self.dependency_intel.scan_file(target_file, original_content))
+        elif target_file.endswith((".js", ".ts", ".mjs", ".cjs")):
+            baseline_rule_ids.update(f.rule_id for f in self.static_analyzer.scan_file(target_file, original_content))
+        elif ".github/workflows/" in target_file and target_file.endswith((".yml", ".yaml")):
+            baseline_rule_ids.update(f.rule_id for f in self.workflow_linter.scan_file(target_file, original_content))
+
+        # 5. Independent Security Re-scan on Patched File
         re_scan_findings: List[FindingBase] = []
 
         if target_file.endswith("package.json"):
@@ -169,12 +185,7 @@ class PatchVerifier:
         elif ".github/workflows/" in target_file and target_file.endswith((".yml", ".yaml")):
             re_scan_findings.extend(self.workflow_linter.scan_file(target_file, patched_content))
 
-        # 5. Check if original findings on this file were eliminated
-        orig_rule_ids = {
-            f.rule_id
-            for f in original_findings
-            if getattr(f, "file_path", None) == target_file or not getattr(f, "file_path", None)
-        }
+        # 6. Check if original findings on this file were eliminated
         rescan_rule_ids = {f.rule_id for f in re_scan_findings}
 
         persisting = orig_rule_ids.intersection(rescan_rule_ids)
@@ -184,16 +195,6 @@ class PatchVerifier:
                 f"Patch incomplete: rule(s) {', '.join(persisting)} still detected after applying patch.",
                 re_scan_findings,
             )
-
-        # Collect baseline rule IDs on the original unpatched file
-        baseline_rule_ids = set(orig_rule_ids)
-        if target_file.endswith("package.json"):
-            baseline_rule_ids.update(f.rule_id for f in self.static_analyzer.scan_file(target_file, original_content))
-            baseline_rule_ids.update(f.rule_id for f in await self.dependency_intel.scan_file(target_file, original_content))
-        elif target_file.endswith((".js", ".ts", ".mjs", ".cjs")):
-            baseline_rule_ids.update(f.rule_id for f in self.static_analyzer.scan_file(target_file, original_content))
-        elif ".github/workflows/" in target_file and target_file.endswith((".yml", ".yaml")):
-            baseline_rule_ids.update(f.rule_id for f in self.workflow_linter.scan_file(target_file, original_content))
 
         # Check for regressions: high/critical findings in re_scan that did NOT exist in baseline
         regressions = [

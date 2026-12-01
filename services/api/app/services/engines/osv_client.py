@@ -9,16 +9,25 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 import httpx
 
 logger = logging.getLogger("codefort.osv_client")
 
 OSV_URL = "https://api.osv.dev/v1/query"
 
-# Local processed dataset path for offline fallback/caching
-LOCAL_DATASET_PATH = Path(__file__).resolve().parent.parent.parent / "datasets" / "processed" / "vulnerabilities.json"
+# Local processed dataset path for offline fallback/caching (services/api/datasets/...)
+LOCAL_DATASET_PATH = Path(__file__).resolve().parent.parent.parent.parent / "datasets" / "processed" / "vulnerabilities.json"
+
+# In-process lookup cache to keep baseline vs. post-patch checks deterministic and fast
+_OSV_MEMORY_CACHE: Dict[Tuple[str, str, str], List[Dict[str, Any]]] = {}
+
+
+def clear_osv_cache() -> None:
+    """Clears in-memory OSV response cache (used in tests or forced refreshes)."""
+    _OSV_MEMORY_CACHE.clear()
 
 
 async def get_vulnerabilities(
@@ -26,6 +35,7 @@ async def get_vulnerabilities(
     ecosystem: str,
     version: str,
     timeout: float = 20.0,
+    use_cache: bool = True,
 ) -> List[Dict[str, Any]]:
     """Queries the official OSV database API for known vulnerability records.
 
@@ -34,6 +44,16 @@ async def get_vulnerabilities(
             package_name="jinja2", ecosystem="PyPI", version="2.4.1"
         )
     """
+    cache_key = (ecosystem.lower(), package_name.lower(), version)
+    if use_cache and cache_key in _OSV_MEMORY_CACHE:
+        return list(_OSV_MEMORY_CACHE[cache_key])
+
+    if os.environ.get("CODEFORT_OFFLINE_MODE", "").lower() in ("1", "true", "yes"):
+        cached = get_cached_vulnerabilities(package_name, ecosystem, version)
+        if use_cache:
+            _OSV_MEMORY_CACHE[cache_key] = list(cached)
+        return cached
+
     payload = {
         "package": {"name": package_name, "ecosystem": ecosystem},
         "version": version,
@@ -44,11 +64,17 @@ async def get_vulnerabilities(
             response = await client.post(OSV_URL, json=payload)
             response.raise_for_status()
             data = response.json()
-            return data.get("vulns", [])
+            vulns = data.get("vulns", [])
+            if use_cache:
+                _OSV_MEMORY_CACHE[cache_key] = list(vulns)
+            return vulns
     except Exception as exc:
         logger.warning(f"OSV live API query failed for {ecosystem}:{package_name}@{version}: {exc}")
         # Graceful fallback to local verified dataset if available
-        return get_cached_vulnerabilities(package_name, ecosystem, version)
+        cached = get_cached_vulnerabilities(package_name, ecosystem, version)
+        if use_cache:
+            _OSV_MEMORY_CACHE[cache_key] = list(cached)
+        return cached
 
 
 def get_cached_vulnerabilities(

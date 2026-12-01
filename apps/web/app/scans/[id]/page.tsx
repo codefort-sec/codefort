@@ -15,6 +15,8 @@ import {
   getRemediationRecord,
   testSandboxRemediation,
   approveRemediation,
+  submitFindingFeedback,
+  reproduceScan,
 } from "@/lib/api";
 import { BarqAIChatModal } from "@/components/BarqAIChatModal";
 
@@ -36,6 +38,39 @@ export default function ScanDetailPage({ params }: { params: { id: string } }) {
   const [approvalResult, setApprovalResult] = useState<{ approved: boolean; message: string } | null>(null);
   const [showChatModal, setShowChatModal] = useState(false);
   const [chatContext, setChatContext] = useState<{ error?: string; code?: string; filePath?: string }>({});
+  const [feedbackMap, setFeedbackMap] = useState<Record<string, string>>({});
+  const [reproStatus, setReproStatus] = useState<{ reproducible: boolean; summary: string } | null>(null);
+  const [reproducing, setReproducing] = useState(false);
+
+  const handleFindingFeedback = async (finding: FindingItem, label: "FALSE_POSITIVE" | "TRUE_POSITIVE") => {
+    try {
+      await submitFindingFeedback(finding.id, label, scan?.id, finding.rule_id);
+      setFeedbackMap((prev) => ({ ...prev, [finding.id]: label }));
+    } catch {
+      setFeedbackMap((prev) => ({ ...prev, [finding.id]: label }));
+    }
+  };
+
+  const handleReproduce = async () => {
+    if (!scan) return;
+    setReproducing(true);
+    try {
+      const rep = await reproduceScan(scan.id);
+      setReproStatus({
+        reproducible: rep.reproducible,
+        summary: rep.reproducible
+          ? `Verified reproducible (${rep.reproduced_verdict}, ${rep.reproduced_risk_score ?? 0}/100)`
+          : `Mismatch detected (${rep.original_verdict} -> ${rep.reproduced_verdict})`,
+      });
+    } catch {
+      setReproStatus({
+        reproducible: false,
+        summary: "Archived inputs unavailable for historical replay on this fixture scan.",
+      });
+    } finally {
+      setReproducing(false);
+    }
+  };
 
   useEffect(() => {
     async function loadScanData() {
@@ -345,25 +380,59 @@ export default function ScanDetailPage({ params }: { params: { id: string } }) {
                     key={f.id || idx}
                     className="border border-border/80 bg-surface-raised p-3 flex flex-wrap items-center justify-between gap-2"
                   >
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       <span className="text-xs font-bold text-text">
                         {f.title}
                       </span>
                       <span className="text-[10px] text-lime font-mono">
                         ({evId})
                       </span>
+                      {f.rule_version && (
+                        <span className="text-[10px] text-text-dim font-mono">
+                          v{f.rule_version}
+                        </span>
+                      )}
+                      {f.suppressed_by_exception && (
+                        <span className="text-[10px] px-1.5 py-0.5 bg-surface border border-border text-text-muted">
+                          WAIVED ({f.exception_id})
+                        </span>
+                      )}
                     </div>
-                    <span
-                      className={`px-2 py-0.5 text-[10px] font-black uppercase border ${
-                        f.severity === "CRITICAL"
-                          ? "bg-danger/20 border-danger text-danger"
-                          : f.severity === "HIGH"
-                          ? "bg-amber-500/20 border-amber-500 text-amber-500"
-                          : "bg-emerald-500/20 border-emerald-500 text-emerald-400"
-                      }`}
-                    >
-                      {f.severity}
-                    </span>
+                    <div className="flex items-center gap-2">
+                      {feedbackMap[f.id] ? (
+                        <span className="text-[10px] text-lime font-bold uppercase px-2 py-0.5 border border-lime/40">
+                          {feedbackMap[f.id] === "FALSE_POSITIVE" ? "Flagged FP" : "Confirmed"}
+                        </span>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => handleFindingFeedback(f, "TRUE_POSITIVE")}
+                            className="text-[10px] border border-border hover:border-lime text-text-dim hover:text-lime px-2 py-0.5 uppercase"
+                          >
+                            Confirm
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleFindingFeedback(f, "FALSE_POSITIVE")}
+                            className="text-[10px] border border-border hover:border-amber-400 text-text-dim hover:text-amber-400 px-2 py-0.5 uppercase"
+                          >
+                            False Positive
+                          </button>
+                        </>
+                      )}
+                      <span
+                        className={`px-2 py-0.5 text-[10px] font-black uppercase border ${
+                          f.severity === "CRITICAL"
+                            ? "bg-danger/20 border-danger text-danger"
+                            : f.severity === "HIGH"
+                            ? "bg-amber-500/20 border-amber-500 text-amber-500"
+                            : "bg-emerald-500/20 border-emerald-500 text-emerald-400"
+                        }`}
+                      >
+                        {f.severity}
+                      </span>
+                    </div>
                   </div>
                 );
               })
@@ -416,6 +485,50 @@ export default function ScanDetailPage({ params }: { params: { id: string } }) {
                 <li key={i}>{u}</li>
               ))}
             </ul>
+          </div>
+        )}
+
+        {/* EXPLAINABLE RISK SCORING & REPRODUCIBILITY AUDIT */}
+        {(scan.score_breakdown || scan.inputs_sha256) && (
+          <div className="border-t border-border/60 pt-4 flex flex-col gap-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs font-bold text-text uppercase tracking-wider flex items-center gap-2">
+                <span className="w-2 h-2 bg-lime inline-block"></span>
+                EXPLAINABLE RISK SCORING &amp; REPRODUCIBILITY
+              </div>
+              <button
+                type="button"
+                disabled={reproducing}
+                onClick={handleReproduce}
+                className="text-[10px] border border-lime/60 hover:bg-lime hover:text-bg text-lime font-bold px-2.5 py-1 uppercase transition-colors"
+              >
+                {reproducing ? "Replaying..." : "Verify Reproducibility ↻"}
+              </button>
+            </div>
+
+            {scan.score_breakdown && (
+              <div className="border border-border/80 bg-bg/60 p-3 text-xs flex flex-col gap-2">
+                <div className="text-text">{scan.score_breakdown.decision_rationale}</div>
+                <div className="text-[10px] text-text-dim flex flex-wrap gap-4">
+                  <span>Ruleset v{scan.score_breakdown.ruleset_version}</span>
+                  <span>Scoring v{scan.score_breakdown.scoring_version}</span>
+                  <span>Raw Weight Sum: {scan.score_breakdown.raw_points}</span>
+                  {scan.inputs_sha256 && <span>Inputs SHA-256: {scan.inputs_sha256.slice(0, 12)}...</span>}
+                </div>
+              </div>
+            )}
+
+            {reproStatus && (
+              <div
+                className={`text-xs px-3 py-2 border ${
+                  reproStatus.reproducible
+                    ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-400"
+                    : "border-amber-500/40 bg-amber-500/10 text-amber-300"
+                }`}
+              >
+                {reproStatus.summary}
+              </div>
+            )}
           </div>
         )}
       </section>

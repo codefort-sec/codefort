@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 from typing import Any, Dict, List, Optional
 import httpx
@@ -1015,7 +1016,8 @@ class BarqAIEngine:
         if osv_evidence is None:
             osv_evidence = self._extract_osv_evidence(files, findings)
 
-        if selected_provider == "deterministic":
+        offline = os.environ.get("CODEFORT_OFFLINE_MODE", "").lower() in ("1", "true", "yes")
+        if selected_provider == "deterministic" or (offline and provider is None):
             return self._generate_deterministic(files, findings, verdict, osv_evidence=osv_evidence)
 
         # 1. Gemini Preferred

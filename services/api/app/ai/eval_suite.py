@@ -495,10 +495,18 @@ def main():
         action="store_true",
         help="Execute multi-model comparative benchmark (Qwen vs Gemini vs Deterministic)",
     )
+    parser.add_argument(
+        "--corpus",
+        action="store_true",
+        help="Run the 50-case malicious + benign PR benchmark corpus & scanner comparison",
+    )
 
     args = parser.parse_args()
 
-    if args.compare:
+    if args.corpus:
+        from app.ai.pr_benchmark import run_pr_corpus_benchmark
+        asyncio.run(run_pr_corpus_benchmark(verbose=True))
+    elif args.compare:
         asyncio.run(run_comparative_benchmark())
     else:
         asyncio.run(run_benchmark(provider=args.provider, model=args.model))

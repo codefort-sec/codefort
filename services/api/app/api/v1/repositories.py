@@ -1,15 +1,18 @@
-"""Repository management and PR listing endpoints with workspace isolation."""
+"""Repository management, effective policy inheritance, and PR listing endpoints."""
+
+from __future__ import annotations
 
 import os
 import re
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
-from fastapi import APIRouter, Header, Path, Query
+from typing import Dict, List, Optional
+from fastapi import APIRouter, Header, Path
 import httpx
 
 from app.core.config import settings
 from app.core.errors import BadRequestException, NotFoundException
+from app.schemas.policy import PolicyConfig
 from app.schemas.repository import (
     RepositoryConnectRequest,
     RepositoryPolicyUpdate,
@@ -17,6 +20,8 @@ from app.schemas.repository import (
     RepositoryResponse,
 )
 from app.services.mock_engine import mock_store
+from app.services.persistence import persistent_store
+from app.services.policy import merge_org_and_repo_policy
 
 router = APIRouter(prefix="/repositories", tags=["Repositories"])
 
@@ -30,26 +35,19 @@ def _make_demo_repo() -> RepositoryResponse:
         full_name="codefort-sec/vulnerable-test-repo",
         is_private=False,
         is_connected=True,
-        policy={
-            "block_on_critical": True,
-            "review_on_high": True,
-            "require_static": True,
-            "require_dependency": True,
-        },
+        policy=PolicyConfig().model_dump(),
         created_at=datetime(2026, 10, 31, 0, 0, 0, tzinfo=timezone.utc),
     )
 
 
-# Workspace-scoped repository store to isolate individual user browser sessions
-_workspace_repositories: Dict[str, Dict[str, RepositoryResponse]] = {}
-
-
 def get_workspace_repos(ws_id: str) -> Dict[str, RepositoryResponse]:
-    if ws_id not in _workspace_repositories:
-        _workspace_repositories[ws_id] = {
-            "repo_vulnerable": _make_demo_repo(),
-        }
-    return _workspace_repositories[ws_id]
+    """Loads persisted repositories for a workspace, seeding the demo repo on initial access."""
+    existing = persistent_store.list_repos(ws_id)
+    if not existing:
+        demo = _make_demo_repo()
+        persistent_store.save_repo(ws_id, demo, actor="seed")
+        existing = [demo]
+    return {r.id: r for r in existing}
 
 
 @router.get("", response_model=List[RepositoryResponse])
@@ -58,8 +56,7 @@ async def list_repositories(
 ):
     """Lists repositories accessible to this workspace session."""
     ws_id = x_workspace_id or "default"
-    repos = get_workspace_repos(ws_id)
-    return list(repos.values())
+    return list(get_workspace_repos(ws_id).values())
 
 
 @router.post("", response_model=RepositoryResponse, status_code=201)
@@ -67,7 +64,7 @@ async def register_repository(
     body: RepositoryRegisterRequest,
     x_workspace_id: Optional[str] = Header(None, alias="X-Workspace-Id"),
 ):
-    """Registers and connects a new GitHub repository for this workspace."""
+    """Registers and connects a new GitHub repository with persisted policy settings."""
     ws_id = x_workspace_id or "default"
     repos = get_workspace_repos(ws_id)
 
@@ -82,24 +79,18 @@ async def register_repository(
     owner, repo_name = parts[0], parts[1]
     canonical_name = f"{owner}/{repo_name}"
 
-    # Check if already registered in this workspace
+    org_policy = persistent_store.get_org_policy(owner)
+    effective_policy = merge_org_and_repo_policy(org_policy, body.policy).model_dump()
+
     for r in repos.values():
         if r.full_name.lower() == canonical_name.lower():
             r.is_connected = True
-            if body.policy:
-                r.policy = body.policy
+            if body.policy is not None:
+                r.policy = effective_policy
+            persistent_store.save_repo(ws_id, r, actor="workspace")
             return r
 
     repo_id = f"repo_{uuid.uuid4().hex[:6]}"
-    default_policy = {
-        "block_on_critical": True,
-        "review_on_high": True,
-        "require_static": True,
-        "require_dependency": True,
-    }
-    if body.policy:
-        default_policy.update(body.policy)
-
     new_repo = RepositoryResponse(
         id=repo_id,
         github_repo_id=abs(hash(canonical_name)) % 1000000 + 10000,
@@ -108,10 +99,10 @@ async def register_repository(
         full_name=canonical_name,
         is_private=False,
         is_connected=True,
-        policy=default_policy,
+        policy=effective_policy,
         created_at=datetime.now(timezone.utc),
     )
-    repos[repo_id] = new_repo
+    persistent_store.save_repo(ws_id, new_repo, actor="workspace")
     return new_repo
 
 
@@ -121,7 +112,7 @@ async def get_repository(
     repo: str = Path(..., description="Repository name"),
     x_workspace_id: Optional[str] = Header(None, alias="X-Workspace-Id"),
 ):
-    """Retrieves repository details and policy."""
+    """Retrieves repository details and effective inherited policy."""
     ws_id = x_workspace_id or "default"
     full_name = f"{owner}/{repo}"
     repos = get_workspace_repos(ws_id)
@@ -130,6 +121,7 @@ async def get_repository(
         if r.full_name.lower() == full_name.lower():
             return r
 
+    effective = persistent_store.get_effective_policy(owner, full_name, workspace_id=ws_id).model_dump()
     if full_name == "codefort-sec/clean-test-repo":
         return RepositoryResponse(
             id="repo_clean",
@@ -139,16 +131,10 @@ async def get_repository(
             full_name="codefort-sec/clean-test-repo",
             is_private=False,
             is_connected=True,
-            policy={
-                "block_on_critical": True,
-                "review_on_high": True,
-                "require_static": True,
-                "require_dependency": True,
-            },
+            policy=effective,
             created_at=datetime(2026, 10, 31, 0, 0, 0, tzinfo=timezone.utc),
         )
 
-    # Return resilient dynamic object so direct deep links never 404
     return RepositoryResponse(
         id=f"repo_{uuid.uuid4().hex[:6]}",
         github_repo_id=abs(hash(full_name)) % 1000000 + 10000,
@@ -157,14 +143,32 @@ async def get_repository(
         full_name=full_name,
         is_private=False,
         is_connected=True,
-        policy={
-            "block_on_critical": True,
-            "review_on_high": True,
-            "require_static": True,
-            "require_dependency": True,
-        },
+        policy=effective,
         created_at=datetime.now(timezone.utc),
     )
+
+
+@router.get("/{owner}/{repo}/effective-policy")
+async def get_repository_effective_policy(
+    owner: str = Path(...),
+    repo: str = Path(...),
+    x_workspace_id: Optional[str] = Header(None, alias="X-Workspace-Id"),
+):
+    """Returns effective merged policy combining organization baseline/locks with repository overrides."""
+    ws_id = x_workspace_id or "default"
+    full_name = f"{owner}/{repo}"
+    org_policy = persistent_store.get_org_policy(owner)
+    repo_obj = persistent_store.get_repo(ws_id, full_name)
+    effective = merge_org_and_repo_policy(org_policy, repo_obj.policy if repo_obj else None)
+    exceptions = persistent_store.get_applicable_exceptions(owner, full_name)
+    return {
+        "repository": full_name,
+        "organization": owner,
+        "organization_policy": org_policy,
+        "repository_policy": repo_obj.policy if repo_obj else None,
+        "effective_policy": effective.model_dump(),
+        "active_exceptions_count": len(exceptions),
+    }
 
 
 @router.post("/{repository_id}/connect", response_model=RepositoryResponse)
@@ -177,19 +181,18 @@ async def connect_repository(
     ws_id = x_workspace_id or "default"
     repos = get_workspace_repos(ws_id)
 
-    target_repo = repos.get(repository_id)
-    if not target_repo:
-        for r in repos.values():
-            if r.full_name.lower() == repository_id.lower():
-                target_repo = r
-                break
-
+    target_repo = repos.get(repository_id) or next(
+        (r for r in repos.values() if r.full_name.lower() == repository_id.lower()),
+        None,
+    )
     if not target_repo:
         raise NotFoundException(message=f"Repository {repository_id} not found.", code="RESOURCE_NOT_FOUND")
 
     target_repo.is_connected = True
-    if body and body.policy:
-        target_repo.policy = body.policy
+    if body and body.policy is not None:
+        org_policy = persistent_store.get_org_policy(target_repo.owner_login)
+        target_repo.policy = merge_org_and_repo_policy(org_policy, body.policy).model_dump()
+    persistent_store.save_repo(ws_id, target_repo, actor="workspace")
     return target_repo
 
 
@@ -198,29 +201,12 @@ async def disconnect_repository(
     repository_id: str = Path(..., description="Repository ID or full name"),
     x_workspace_id: Optional[str] = Header(None, alias="X-Workspace-Id"),
 ):
-    """Disables CodeFort scanning on a repository and removes it from the active workspace."""
+    """Disables CodeFort scanning on a repository and removes it from workspace persistence."""
     ws_id = x_workspace_id or "default"
-    repos = get_workspace_repos(ws_id)
+    removed = persistent_store.delete_repo(ws_id, repository_id)
+    if removed:
+        return removed
 
-    target_key = None
-    target_repo = None
-
-    if repository_id in repos:
-        target_key = repository_id
-        target_repo = repos[repository_id]
-    else:
-        for k, r in repos.items():
-            if r.id == repository_id or r.full_name.lower() == repository_id.lower():
-                target_key = k
-                target_repo = r
-                break
-
-    if target_key:
-        del repos[target_key]
-        target_repo.is_connected = False
-        return target_repo
-
-    # Return clean fallback so deletion doesn't fail
     return RepositoryResponse(
         id=repository_id,
         github_repo_id=1,
@@ -241,16 +227,19 @@ async def update_repository_policy(
     body: RepositoryPolicyUpdate = ...,
     x_workspace_id: Optional[str] = Header(None, alias="X-Workspace-Id"),
 ):
-    """Updates security policy for a connected repository."""
+    """Updates security policy for a repository while honoring organization locked controls."""
     ws_id = x_workspace_id or "default"
     full_name = f"{owner}/{repo}"
     repos = get_workspace_repos(ws_id)
 
-    for r in repos.values():
-        if r.full_name.lower() == full_name.lower():
-            r.policy = body.policy
-            return r
-    raise NotFoundException(message=f"Repository {full_name} not found.", code="RESOURCE_NOT_FOUND")
+    target = next((r for r in repos.values() if r.full_name.lower() == full_name.lower()), None)
+    if not target:
+        raise NotFoundException(message=f"Repository {full_name} not found.", code="RESOURCE_NOT_FOUND")
+
+    org_policy = persistent_store.get_org_policy(owner)
+    target.policy = merge_org_and_repo_policy(org_policy, body.policy).model_dump()
+    persistent_store.save_repo(ws_id, target, actor="policy_update")
+    return target
 
 
 @router.get("/{owner}/{repo}/pull-requests")
@@ -258,27 +247,26 @@ async def list_pull_requests(
     owner: str = Path(...),
     repo: str = Path(...),
 ):
-    """Lists pull requests and their latest scan status."""
+    """Lists pull requests and their latest persisted/seeded scan status."""
     full_name = f"{owner}/{repo}"
 
-    # Curated demo scenarios for evaluation benchmark repositories
     if full_name == "codefort-sec/vulnerable-test-repo":
         pr_definitions = [
             (1, "feat(analytics): add telemetry collector and install hook", "malicious-contributor"),
             (2, "fix(deps): replace HTTP client with lightweight utility", "dev-collaborator"),
             (3, "ci: add automated PR title validator workflow", "ci-bot"),
         ]
-        prs = []
-        for pr_num, title, author in pr_definitions:
-            prs.append({
+        return [
+            {
                 "pull_request_number": pr_num,
                 "title": title,
                 "author_login": author,
                 "state": "open",
                 "html_url": f"https://github.com/{owner}/{repo}/pull/{pr_num}",
                 "latest_scan": mock_store.get_latest_scan_for_pr(full_name, pr_num),
-            })
-        return prs
+            }
+            for pr_num, title, author in pr_definitions
+        ]
 
     if full_name == "codefort-sec/clean-test-repo":
         return [
@@ -292,80 +280,92 @@ async def list_pull_requests(
             }
         ]
 
-    # For user-connected repositories:
-    # 1. Primary attempt via GitHub REST API
-    token = getattr(settings, "GITHUB_TOKEN", None) or os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
-    headers = {
-        "Accept": "application/vnd.github.v3+json",
-        "User-Agent": "CodeFort-Dashboard",
-    }
-    if token:
-        headers["Authorization"] = f"token {token}"
+    offline = os.environ.get("CODEFORT_OFFLINE_MODE", "").lower() in ("1", "true", "yes")
+    if not offline:
+        token = getattr(settings, "GITHUB_TOKEN", None) or os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+        headers = {
+            "Accept": "application/vnd.github.v3+json",
+            "User-Agent": "CodeFort-Dashboard",
+        }
+        if token:
+            headers["Authorization"] = f"token {token}"
 
-    try:
-        async with httpx.AsyncClient(timeout=4.0) as client:
-            resp = await client.get(
-                f"https://api.github.com/repos/{owner}/{repo}/pulls?state=all&per_page=15",
-                headers=headers,
-            )
-            if resp.status_code == 200:
-                gh_prs = resp.json()
-                prs = []
-                for item in gh_prs:
-                    pr_num = item.get("number")
-                    prs.append({
-                        "pull_request_number": pr_num,
-                        "title": item.get("title", f"Pull Request #{pr_num}"),
-                        "author_login": item.get("user", {}).get("login", "unknown"),
-                        "state": item.get("state", "open"),
-                        "html_url": item.get("html_url", f"https://github.com/{owner}/{repo}/pull/{pr_num}"),
-                        "latest_scan": mock_store.get_latest_scan_for_pr(full_name, pr_num),
-                    })
-                if prs:
-                    return prs
-    except Exception:
-        pass
+        try:
+            async with httpx.AsyncClient(timeout=4.0) as client:
+                resp = await client.get(
+                    f"https://api.github.com/repos/{owner}/{repo}/pulls?state=all&per_page=15",
+                    headers=headers,
+                )
+                if resp.status_code == 200:
+                    gh_prs = resp.json()
+                    prs = [
+                        {
+                            "pull_request_number": item.get("number"),
+                            "title": item.get("title", f"Pull Request #{item.get('number')}"),
+                            "author_login": item.get("user", {}).get("login", "unknown"),
+                            "state": item.get("state", "open"),
+                            "html_url": item.get("html_url", f"https://github.com/{owner}/{repo}/pull/{item.get('number')}"),
+                            "latest_scan": mock_store.get_latest_scan_for_pr(full_name, item.get("number")),
+                        }
+                        for item in gh_prs
+                    ]
+                    if prs:
+                        return prs
+        except Exception:
+            pass
 
-    # 2. Secondary: Fallback to public GitHub pull requests page (bypasses REST API rate limits)
-    try:
-        async with httpx.AsyncClient(follow_redirects=True, timeout=5.0) as client:
-            html_resp = await client.get(
-                f"https://github.com/{owner}/{repo}/pulls",
-                headers={"User-Agent": "CodeFort-Dashboard"}
-            )
-            if html_resp.status_code == 200:
-                found_nums = re.findall(rf"/{re.escape(owner)}/{re.escape(repo)}/pull/(\d+)", html_resp.text)
-                if found_nums:
-                    unique_nums = sorted(list(set(int(n) for n in found_nums)), reverse=True)
-                    scraped_prs = []
-                    for pr_num in unique_nums[:15]:
-                        scraped_prs.append({
-                            "pull_request_number": pr_num,
-                            "title": f"Pull Request #{pr_num}",
-                            "author_login": "contributor",
-                            "state": "open",
-                            "html_url": f"https://github.com/{owner}/{repo}/pull/{pr_num}",
-                            "latest_scan": mock_store.get_latest_scan_for_pr(full_name, pr_num),
-                        })
-                    if scraped_prs:
-                        return scraped_prs
-    except Exception:
-        pass
+        try:
+            async with httpx.AsyncClient(follow_redirects=True, timeout=5.0) as client:
+                html_resp = await client.get(
+                    f"https://github.com/{owner}/{repo}/pulls",
+                    headers={"User-Agent": "CodeFort-Dashboard"},
+                )
+                if html_resp.status_code == 200:
+                    found_nums = re.findall(rf"/{re.escape(owner)}/{re.escape(repo)}/pull/(\d+)", html_resp.text)
+                    if found_nums:
+                        unique_nums = sorted(list(set(int(n) for n in found_nums)), reverse=True)
+                        return [
+                            {
+                                "pull_request_number": pr_num,
+                                "title": f"Pull Request #{pr_num}",
+                                "author_login": "contributor",
+                                "state": "open",
+                                "html_url": f"https://github.com/{owner}/{repo}/pull/{pr_num}",
+                                "latest_scan": mock_store.get_latest_scan_for_pr(full_name, pr_num),
+                            }
+                            for pr_num in unique_nums[:15]
+                        ]
+        except Exception:
+            pass
 
-    # 3. Tertiary: Check if any scans were triggered in mock_store for this repo
     recorded_prs = []
+    seen_nums = set()
+    for scan in persistent_store.list_scans(repository=full_name, limit=25):
+        if scan.pull_request not in seen_nums:
+            seen_nums.add(scan.pull_request)
+            recorded_prs.append({
+                "pull_request_number": scan.pull_request,
+                "title": f"Pull Request #{scan.pull_request}",
+                "author_login": "contributor",
+                "state": "open",
+                "html_url": f"https://github.com/{owner}/{repo}/pull/{scan.pull_request}",
+                "latest_scan": scan,
+            })
+
     for pr_key, scan_id in mock_store.pr_latest_scan.items():
         if pr_key.startswith(f"{full_name}#"):
             try:
                 pr_num = int(pr_key.split("#")[1])
-                scan = mock_store.get_scan(scan_id)
+                if pr_num in seen_nums:
+                    continue
+                seen_nums.add(pr_num)
                 recorded_prs.append({
                     "pull_request_number": pr_num,
                     "title": f"Pull Request #{pr_num}",
                     "author_login": "contributor",
                     "state": "open",
                     "html_url": f"https://github.com/{owner}/{repo}/pull/{pr_num}",
-                    "latest_scan": scan,
+                    "latest_scan": mock_store.get_scan(scan_id),
                 })
             except Exception:
                 continue
@@ -373,7 +373,6 @@ async def list_pull_requests(
     if recorded_prs:
         return sorted(recorded_prs, key=lambda x: x["pull_request_number"])
 
-    # Fallback default PR 1 so users can immediately scan
     return [
         {
             "pull_request_number": 1,

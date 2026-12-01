@@ -47,3 +47,12 @@ models/**/checkpoint-*/
 
 # Raw downloaded dataset archives
 datasets/
+!services/api/datasets/
+!services/api/datasets/evaluation/
+!services/api/datasets/evaluation/*.jsonl
+
+# Runtime SQLite database files
+data/
+*.db
+*.db-wal
+*.db-shm

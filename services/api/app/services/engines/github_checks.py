@@ -1,7 +1,7 @@
 """GitHub Checks API integration for publishing security scan results to pull requests.
 
-Publishes check runs with conclusions (success, neutral, failure), line-level annotations,
-and detailed markdown summaries directly to GitHub Pull Requests.
+Publishes check runs with fail-closed conclusions (success, neutral, failure),
+line-level annotations, evidence-linked Markdown summaries, and scan audit URLs.
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ VERDICT_CONCLUSIONS: Dict[str, str] = {
     "PASS": "success",
     "REVIEW": "neutral",
     "BLOCK": "failure",
-    # Additional aliases for robustness
+    "SCAN_ERROR": "failure",
     "SUCCESS": "success",
     "NEUTRAL": "neutral",
     "FAILURE": "failure",
@@ -34,15 +34,17 @@ VERDICT_CONCLUSIONS: Dict[str, str] = {
 
 
 def normalize_verdict(verdict: str) -> str:
-    """Normalizes input verdict string to canonical PASS, REVIEW, or BLOCK."""
+    """Normalizes input verdict string to canonical PASS, REVIEW, BLOCK, or SCAN_ERROR."""
     v_upper = verdict.strip().upper()
     if v_upper in ("PASS", "SUCCESS", "CLEAN"):
         return "PASS"
-    elif v_upper in ("BLOCK", "BLOCKED", "FAILURE", "CRITICAL"):
+    if v_upper in ("BLOCK", "BLOCKED", "FAILURE", "CRITICAL"):
         return "BLOCK"
-    elif v_upper in ("REVIEW", "REVIEW_REQUIRED", "NEUTRAL", "WARNING"):
+    if v_upper in ("SCAN_ERROR", "ERROR", "FAILED"):
+        return "SCAN_ERROR"
+    if v_upper in ("REVIEW", "REVIEW_REQUIRED", "NEUTRAL", "WARNING"):
         return "REVIEW"
-    elif v_upper in VERDICT_CONCLUSIONS:
+    if v_upper in VERDICT_CONCLUSIONS:
         return v_upper
     raise ValueError(f"Invalid security verdict: {verdict}")
 
@@ -55,44 +57,20 @@ async def publish_check(
     verdict: str = "REVIEW",
     summary: str = "",
     annotations: Optional[List[Dict[str, Any]]] = None,
+    details_url: Optional[str] = None,
+    external_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """
-    Publishes a check run to the GitHub Checks API for the specified commit SHA.
-
-    Maps:
-      - PASS   -> success
-      - REVIEW -> neutral
-      - BLOCK  -> failure
-
-    Args:
-        owner: GitHub repository owner / organization.
-        repo: Repository name.
-        head_sha: Exact PR head commit SHA.
-        installation_token: Optional GitHub App installation access token.
-        verdict: 'PASS', 'REVIEW', or 'BLOCK'.
-        summary: Markdown explanation summary for the check run.
-        annotations: Optional list of line-level annotations.
-
-    Returns:
-        Dict containing check run details (GitHub API response or simulated payload).
-    """
-    # 1. Validate and map verdict to conclusion
-    try:
-        canonical_verdict = normalize_verdict(verdict)
-    except ValueError:
-        raise ValueError(f"Invalid security verdict: {verdict}")
-
+    """Publishes a Check Run to the GitHub Checks API for a commit SHA."""
+    canonical_verdict = normalize_verdict(verdict)
     conclusion = VERDICT_CONCLUSIONS.get(canonical_verdict)
     if not conclusion:
         raise ValueError(f"Invalid security verdict: {verdict}")
 
-    # 2. Construct output payload
     output: Dict[str, Any] = {
         "title": f"CODEFORT: {canonical_verdict}",
         "summary": summary or f"CODEFORT Security analysis completed with verdict: {canonical_verdict}",
     }
     if annotations:
-        # GitHub Checks API caps annotations at 50 per request
         output["annotations"] = annotations[:50]
 
     payload: Dict[str, Any] = {
@@ -102,8 +80,11 @@ async def publish_check(
         "conclusion": conclusion,
         "output": output,
     }
+    if details_url:
+        payload["details_url"] = details_url
+    if external_id:
+        payload["external_id"] = external_id
 
-    # 3. Determine active token
     token = installation_token or getattr(settings, "GITHUB_TOKEN", None) or os.environ.get("GITHUB_TOKEN")
 
     check_record: Dict[str, Any] = {
@@ -113,13 +94,14 @@ async def publish_check(
         "head_sha": head_sha,
         "verdict": canonical_verdict,
         "conclusion": conclusion,
+        "details_url": details_url,
+        "external_id": external_id,
         "payload": payload,
         "published_at": datetime.now(timezone.utc).isoformat(),
         "simulated": True,
     }
 
-    # 4. Attempt live GitHub API call if token provided
-    if token and not os.environ.get("CODEFORT_OFFLINE_MODE"):
+    if token and os.environ.get("CODEFORT_OFFLINE_MODE", "").lower() not in ("1", "true", "yes"):
         headers = {
             "Authorization": f"Bearer {token}",
             "Accept": "application/vnd.github+json",
@@ -138,12 +120,12 @@ async def publish_check(
                     logger.info("Successfully published GitHub check run %s to %s/%s", check_record["id"], owner, repo)
                 else:
                     logger.warning(
-                        "GitHub Checks API returned %s: %s (falling back to simulated record)",
+                        "GitHub Checks API returned %s: %s (recorded fail-safe local check)",
                         res.status_code,
                         res.text[:200],
                     )
         except Exception as err:
-            logger.warning("Error communicating with GitHub Checks API: %s (falling back to simulated record)", err)
+            logger.warning("Error communicating with GitHub Checks API: %s (recorded fail-safe local check)", err)
 
     _published_checks.append(check_record)
     return check_record
@@ -155,25 +137,45 @@ def format_check_summary(
     barqai_summary: Any,
     findings: List[Any],
     remediation_text: Optional[str] = None,
+    score_breakdown: Optional[Any] = None,
+    scan_id: Optional[str] = None,
 ) -> str:
-    """
-    Formats a rich GitHub-compatible Markdown check summary.
-
-    Includes:
-      - Overall verdict and risk score
-      - BARQAI analysis and explanation
-      - Categorized security findings
-      - Suggested remediation steps
-    """
+    """Formats a reproducible, evidence-backed Markdown summary for GitHub Checks."""
     v_upper = verdict.strip().upper()
-    badge = "🟢 PASS" if v_upper == "PASS" else ("🟡 REVIEW REQUIRED" if v_upper == "REVIEW" else "🔴 BLOCKED")
+    if v_upper == "PASS":
+        badge = "🟢 PASS"
+    elif v_upper == "REVIEW":
+        badge = "🟡 REVIEW REQUIRED"
+    elif v_upper == "SCAN_ERROR":
+        badge = "🔴 SCAN ERROR (FAIL-CLOSED)"
+    else:
+        badge = "🔴 BLOCKED"
 
     lines = [
         f"## CODEFORT Security Check — {badge}",
         f"**Risk Score:** `{risk_score}/100` | **Verdict:** `{v_upper}`",
-        "",
-        "### 🧠 BARQAI Security Intelligence",
     ]
+    if scan_id:
+        lines.append(f"**Audit Scan ID:** `{scan_id}` | **Dashboard:** https://codefort-web.vercel.app/scans/{scan_id}")
+    lines.append("")
+
+    if score_breakdown is not None:
+        rationale = getattr(score_breakdown, "decision_rationale", None) or (
+            score_breakdown.get("decision_rationale") if isinstance(score_breakdown, dict) else None
+        )
+        scoring_ver = getattr(score_breakdown, "scoring_version", None) or (
+            score_breakdown.get("scoring_version") if isinstance(score_breakdown, dict) else None
+        )
+        ruleset_ver = getattr(score_breakdown, "ruleset_version", None) or (
+            score_breakdown.get("ruleset_version") if isinstance(score_breakdown, dict) else None
+        )
+        if rationale:
+            lines.append(f"**Policy Rationale:** {rationale}")
+        if scoring_ver or ruleset_ver:
+            lines.append(f"**Versions:** Ruleset `{ruleset_ver or '2026.12.0'}` / Scoring `{scoring_ver or '2.0.0'}`")
+        lines.append("")
+
+    lines.append("### 🧠 BARQAI Security Intelligence")
 
     if hasattr(barqai_summary, "what_changed"):
         lines.append(f"**What Changed:** {barqai_summary.what_changed}")
@@ -185,31 +187,52 @@ def format_check_summary(
     elif isinstance(barqai_summary, dict) and "why_it_matters" in barqai_summary:
         lines.append(f"**Impact Assessment:** {barqai_summary['why_it_matters']}")
 
-    if hasattr(barqai_summary, "evidence_observed") and barqai_summary.evidence_observed:
+    ev_list = (
+        barqai_summary.evidence_observed
+        if hasattr(barqai_summary, "evidence_observed")
+        else (barqai_summary.get("evidence_observed") if isinstance(barqai_summary, dict) else None)
+    )
+    if ev_list:
         lines.append("")
         lines.append("**Evidence Observed:**")
-        for ev in barqai_summary.evidence_observed[:5]:
-            lines.append(f"- {ev}")
-    elif isinstance(barqai_summary, dict) and barqai_summary.get("evidence_observed"):
-        lines.append("")
-        lines.append("**Evidence Observed:**")
-        for ev in barqai_summary["evidence_observed"][:5]:
+        for ev in ev_list[:5]:
             lines.append(f"- {ev}")
 
     lines.append("")
     lines.append("### 🔍 Detected Security Findings")
 
-    if not findings:
-        lines.append("✅ No critical vulnerabilities or suspicious supply chain indicators detected.")
+    active = [
+        f
+        for f in findings
+        if not (getattr(f, "suppressed_by_exception", False) or (isinstance(f, dict) and f.get("suppressed_by_exception")))
+    ]
+    waived = [
+        f
+        for f in findings
+        if (getattr(f, "suppressed_by_exception", False) or (isinstance(f, dict) and f.get("suppressed_by_exception")))
+    ]
+
+    if not active:
+        lines.append("✅ No active security vulnerabilities or suspicious supply chain indicators detected.")
     else:
-        for f in findings[:10]:
+        for f in active[:10]:
             title = getattr(f, "title", None) or (f.get("title") if isinstance(f, dict) else "Security finding")
             sev = getattr(f, "severity", None) or (f.get("severity") if isinstance(f, dict) else "MEDIUM")
             sev_str = sev.value.upper() if hasattr(sev, "value") else str(sev).upper()
             file_path = getattr(f, "file_path", None) or (f.get("file_path") if isinstance(f, dict) else "")
             line_no = getattr(f, "line_start", None) or (f.get("line_start") if isinstance(f, dict) else "")
+            ev_id = getattr(f, "evidence_id", None) or (f.get("evidence_id") if isinstance(f, dict) else None)
             loc = f" (`{file_path}:{line_no}`)" if file_path else ""
-            lines.append(f"- **[{sev_str}]** {title}{loc}")
+            ev_tag = f" `[EVIDENCE: {ev_id}]`" if ev_id else ""
+            lines.append(f"- **[{sev_str}]** {title}{loc}{ev_tag}")
+
+    if waived:
+        lines.append("")
+        lines.append(f"*Waived by active policy exceptions ({len(waived)}):*")
+        for f in waived[:5]:
+            title = getattr(f, "title", None) or (f.get("title") if isinstance(f, dict) else "Finding")
+            exc_id = getattr(f, "exception_id", None) or (f.get("exception_id") if isinstance(f, dict) else "waived")
+            lines.append(f"- ~~{title}~~ *(Exception `{exc_id}`)*")
 
     lines.append("")
     lines.append("### 🛠️ Remediation & Recommendations")
@@ -229,10 +252,16 @@ def format_check_summary(
 
 
 def format_check_annotations(findings: List[Any]) -> List[Dict[str, Any]]:
-    """Converts normalized findings into GitHub Checks API line-level annotations."""
+    """Converts active normalized findings into GitHub Checks API line-level annotations."""
     annotations: List[Dict[str, Any]] = []
 
     for f in findings:
+        is_waived = getattr(f, "suppressed_by_exception", False) or (
+            isinstance(f, dict) and f.get("suppressed_by_exception")
+        )
+        if is_waived:
+            continue
+
         file_path = getattr(f, "file_path", None) or (f.get("file_path") if isinstance(f, dict) else None)
         if not file_path:
             continue
@@ -253,8 +282,11 @@ def format_check_annotations(findings: List[Any]) -> List[Dict[str, Any]]:
         title = getattr(f, "title", None) or (f.get("title") if isinstance(f, dict) else "Security finding")
         desc = getattr(f, "description", None) or (f.get("description") if isinstance(f, dict) else title)
         recomm = getattr(f, "recommendation", None) or (f.get("recommendation") if isinstance(f, dict) else "")
+        ev_id = getattr(f, "evidence_id", None) or (f.get("evidence_id") if isinstance(f, dict) else "")
 
         msg = desc
+        if ev_id:
+            msg += f"\nEvidence: {ev_id}"
         if recomm:
             msg += f"\nRecommendation: {recomm}"
 

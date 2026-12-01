@@ -31,14 +31,49 @@ export async function apiFetch<T>(path: string, options: RequestInit = {}): Prom
   return res.json();
 }
 
+export interface ScoreBreakdownItem {
+  finding_id: string;
+  rule_id: string;
+  rule_version: string;
+  category: string;
+  severity: string;
+  base_weight: number;
+  confidence: number;
+  contribution: number;
+  suppressed: boolean;
+  exception_id?: string | null;
+  reason: string;
+}
+
+export interface ScoreBreakdown {
+  scoring_version: string;
+  ruleset_version: string;
+  raw_points: number;
+  final_score: number;
+  risk_level: string;
+  verdict: string;
+  applied_thresholds: Record<string, unknown>;
+  decision_rationale: string;
+  contributions: ScoreBreakdownItem[];
+  suppressed_count: number;
+  exceptions_applied: string[];
+}
+
 export interface ScanDetail {
   id: string;
   repository: string;
   pull_request: number;
+  head_sha?: string;
   status: string;
   verdict: string;
   risk_score: number | null;
   risk_level?: string;
+  scoring_version?: string;
+  ruleset_version?: string;
+  inputs_sha256?: string;
+  score_breakdown?: ScoreBreakdown | null;
+  exceptions_applied?: string[];
+  diff_retrieval_error?: string | null;
   coverage: {
     static_analysis: string;
     dependency_intel: string;
@@ -81,6 +116,9 @@ export interface FindingItem {
   id: string;
   scan_id: string;
   rule_id: string;
+  rule_version?: string;
+  category?: string;
+  cwe?: string;
   title: string;
   description?: string;
   severity: "INFO" | "LOW" | "MEDIUM" | "HIGH" | "CRITICAL";
@@ -90,6 +128,35 @@ export interface FindingItem {
   evidence_id?: string;
   recommendation?: string;
   fingerprint: string;
+  suppressed_by_exception?: boolean;
+  exception_id?: string | null;
+}
+
+export async function submitFindingFeedback(
+  findingId: string,
+  label: "FALSE_POSITIVE" | "TRUE_POSITIVE" | "BENIGN_CONTEXT",
+  scanId?: string,
+  ruleId?: string,
+  comment?: string
+): Promise<{ id: string; label: string }> {
+  return apiFetch<{ id: string; label: string }>(`/api/v1/findings/${encodeURIComponent(findingId)}/feedback`, {
+    method: "POST",
+    body: JSON.stringify({ label, scan_id: scanId, rule_id: ruleId, comment }),
+  });
+}
+
+export async function reproduceScan(
+  scanId: string
+): Promise<{
+  reproducible: boolean;
+  original_verdict: string;
+  reproduced_verdict: string;
+  original_risk_score: number | null;
+  reproduced_risk_score: number | null;
+}> {
+  return apiFetch(`/api/v1/scans/${encodeURIComponent(scanId)}/reproduce`, {
+    method: "POST",
+  });
 }
 
 export async function getScan(scanId: string): Promise<ScanDetail> {
